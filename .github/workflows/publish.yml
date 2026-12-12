@@ -1,0 +1,76 @@
+name: update
+run-name: update
+
+on:
+  push:
+    branches: [main]
+    paths: [version.txt]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main' && github.event.forced != true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      REGISTRY: ghcr.io/ecandolos/audit-tb
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: check
+        run: |
+          $version = (Get-Content -LiteralPath version.txt -Raw).Trim()
+          if ($version -cnotmatch '^ci-[0-9]+-[0-9]+$') { throw '版本号格式错误' }
+          $image = "audit-tb:$version"
+          $bundle = [IO.Compression.ZipFile]::OpenRead("$env:GITHUB_WORKSPACE/deployment.zip")
+          try {
+            if ($bundle.GetEntry('.env') -or !$bundle.GetEntry('compose.yaml')) { throw '部署目录内容不符' }
+            $reader = [IO.StreamReader]::new($bundle.GetEntry('.env.example').Open())
+            try { $config = $reader.ReadToEnd() | ConvertFrom-StringData } finally { $reader.Dispose() }
+            if ($config.BID_IMAGE -cne $image -or $config.BID_SERVICE_TOKEN -or $config.LLM_API_KEY) {
+              throw '请核对部署模板中的版本和服务凭据'
+            }
+          } finally { $bundle.Dispose() }
+          "VERSION=$version" >> $env:GITHUB_ENV
+      - name: pull
+        env:
+          DOCKER_CONFIG: ${{ runner.temp }}/anonymous
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          New-Item -Path $env:DOCKER_CONFIG -ItemType Directory | Out-Null
+          $remote = "$($env:REGISTRY):$env:VERSION"
+          for ($attempt = 1; $attempt -le 20; $attempt++) {
+            try {
+              docker pull --platform linux/amd64 $remote
+              break
+            } catch {
+              if ($attempt -eq 20) { throw }
+              Start-Sleep -Seconds 30
+            }
+          }
+          docker tag $remote "audit-tb:$env:VERSION"
+      - name: save
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $image = "audit-tb:$env:VERSION"
+          $base = "audit-tb-$env:VERSION"
+          docker image save --output "$base.tar" $image
+          gzip --fast --no-name "$base.tar"
+          docker image rm $image
+          docker load --input "$base.tar.gz"
+          docker run --rm --read-only --network none $image python -c "from bid_review.services import serve; from aec_review_core import documents"
+          Copy-Item -LiteralPath deployment.zip -Destination "$base-deploy.zip"
+      - name: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $base = "audit-tb-$env:VERSION"
+          gh release create $env:VERSION "$base.tar.gz" "$base-deploy.zip" --repo $env:GITHUB_REPOSITORY --target $env:GITHUB_SHA --title $env:VERSION --notes=''
